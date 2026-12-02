@@ -54,5 +54,7 @@
     "[github-actions-workflow]": {
         "editor.defaultFormatter": "redhat.vscode-yaml"
     },
-    "githubPullRequests.pullBranch": "never"
+    "githubPullRequests.pullBranch": "never",
+    "editor.fontFamily": "JetBrains Mono",
+    "chat.viewSessions.orientation": "stacked"
 }

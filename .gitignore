@@ -6,3 +6,6 @@ Brewfile.lock.json
 # The code/ entries that used to live here are gone with the directory. VS Code
 # is now managed as a single settings.json file, so none of its runtime state
 # (globalStorage, workspaceStorage, History) can land in the repo again.
+
+# A machine set up before install.sh still links VS Code's whole user folder here.
+code/User/
