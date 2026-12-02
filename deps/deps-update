@@ -114,8 +114,10 @@ git_pins() {
 # two copies of it whose types do not mix (chmbr pins syg, and so does chmbr's oar). Move our pin to
 # the commit that dependency uses, and lock again.
 unify_git() {
-  local url shas ours theirs m changed=1
+  local url shas ours theirs m owner changed=1
+  owner=$(git remote get-url origin | sed -E 's#.*github\.com[:/]([^/]+)/.*#\1#')
   while read -r url shas; do
+    [[ $url == https://github.com/$owner/* ]] || continue
     ours=$(sed -nE "\#git *= *\"$url(\.git)?\"#s/.*rev *= *\"([0-9a-f]+)\".*/\1/p" $(git ls-files ':(glob)**/Cargo.toml') | sort -u)
     [ "$(wc -w <<<"$ours")" -eq 1 ] || continue
     theirs=$(tr ' ' '\n' <<<"$shas" | grep -v "^$ours" | sort -u)
