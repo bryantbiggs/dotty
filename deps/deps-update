@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# Move dependencies to their latest releases, majors included. Agents only fix what breaks.
+#
+#   deps-update open <repo>...   Per repo, in a temporary worktree from origin's default branch:
+#                                bump Cargo, npm/pnpm, uv, GitHub Actions and CI tool pins,
+#                                regenerate every lockfile, run clippy, open a PR on the
+#                                chore/update-deps branch. A red check goes to a Haiku agent once.
+#   deps-update land <repo>...   Merge each green update PR. A red one goes to a Haiku agent once.
+#   deps-update tools            Update this machine: brew, mas, rustup, cargo tools, uv, Node 24
+#                                (nvm) and global npm packages.
+#
+# Environment: DEPS_UPDATE_JOBS (build jobs, default 4), DEPS_UPDATE_BUDGET (agent USD cap per
+# fix, default 1), DEPS_UPDATE_NODE (Node line under nvm, default 24). Rust toolchain pins are
+# left alone and reported when behind stable.
+
+set -uo pipefail
+
+BRANCH=chore/update-deps
+TITLE="chore(deps): update all dependencies to latest"
+export CARGO_BUILD_JOBS=${DEPS_UPDATE_JOBS:-4}
+BUDGET=${DEPS_UPDATE_BUDGET:-1}
+
+say() { printf '==> %s\n' "$*"; }
+warn() { printf 'deps-update: %s\n' "$*" >&2; }
+
+# Directories holding a tracked lockfile ($1) next to its manifest ($2). Lockfiles under tests/,
+# test/, fixtures/ and testdata/ are test data and never move.
+lock_dirs() {
+  local d
+  git ls-files ":(glob)**/$1" ':(exclude,glob)**/tests/**' ':(exclude,glob)**/test/**' \
+    ':(exclude,glob)**/fixtures/**' ':(exclude,glob)**/testdata/**' |
+    while read -r f; do
+      d=$(dirname "$f")
+      if [ -f "$d/$2" ]; then echo "$d"; fi
+    done | sort -u
+}
+
+# In-place edit that works with both BSD (macOS) and GNU (Linux) sed.
+sed_i() { sed -i.bak "$1" "$2" && rm -f "$2.bak"; }
+
+# An exact `=` pin that the upgrade moved past what the rest of the graph uses splits a crate that
+# was one copy into two. Such a pin rides along with its dependents (pybuild's get-size2 follows
+# ruff), so put it back on their version.
+hold_pins() {
+  local name pinned other moved=0
+  while read -r name pinned; do
+    [ "$(git show HEAD:./Cargo.lock 2>/dev/null | grep -cxF "name = \"$name\"")" = 1 ] || continue
+    other=$(awk -v n="name = \"$name\"" '$0 == n {getline; gsub(/version = |"/, ""); print}' Cargo.lock |
+      grep -vxF "$pinned" | sort -V | tail -1)
+    [ -n "$other" ] || continue
+    sed_i "s/^$name = \"=$pinned\"/$name = \"=$other\"/; s/^$name = { version = \"=$pinned\"/$name = { version = \"=$other\"/" Cargo.toml
+    warn "$name: held at $other, the version its dependents use, not $pinned"
+    moved=1
+  done < <(sed -nE 's/^([A-Za-z0-9_-]+) *= *(\{ *version *= *)?"=([^"]+)".*/\1 \3/p' Cargo.toml)
+  [ $moved = 0 ] || cargo generate-lockfile
+}
+
+bump() {
+  local d f tok name old new
+  for d in $(lock_dirs Cargo.lock Cargo.toml); do
+    (cd "$d" && cargo upgrade --incompatible allow --pinned allow && rm Cargo.lock && cargo generate-lockfile && hold_pins) || return 1
+  done
+  for d in $(lock_dirs package-lock.json package.json) $(lock_dirs pnpm-lock.yaml package.json); do
+    (
+      cd "$d" || exit 1
+      ws=""
+      if grep -q '"workspaces"' package.json || [ -f pnpm-workspace.yaml ]; then ws="--workspaces --root"; fi
+      # --peer reads the installed packages' peer ranges, so a bump a peer rejects is held back.
+      if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else npm ci --no-audit --no-fund; fi || exit 1
+      npx -y npm-check-updates -u --peer $ws || exit 1
+      rm -rf node_modules
+      if [ -f pnpm-lock.yaml ]; then rm pnpm-lock.yaml && pnpm install; else rm package-lock.json && npm install --no-audit --no-fund; fi
+    ) || return 1
+  done
+  for d in $(lock_dirs uv.lock pyproject.toml); do
+    (cd "$d" && rm uv.lock && uv lock) || return 1
+    grep -nE '^[[:space:]]*"[A-Za-z0-9_.-]+[^"]*(<|==)' "$d/pyproject.toml" | sed "s|^|$d/pyproject.toml: capped: |" >&2
+  done
+  for f in $(git ls-files '.github/workflows/*.yml' '.github/workflows/*.yaml'); do
+    for tok in $(grep -E '^[[:space:]]*tool:' "$f" | sed -E 's/.*tool:[[:space:]]*//; s/,/ /g'); do
+      case "$tok" in *@[0-9]*) ;; *) continue ;; esac
+      name=${tok%@*} old=${tok#*@}
+      new=$(curl -fsS -A deps-update "https://crates.io/api/v1/crates/$name" | jq -r '.crate.max_stable_version // empty') || continue
+      [ -n "$new" ] && [ "$new" != "$old" ] && sed_i "s/$name@$old/$name@$new/g; s/$name-$old/$name-$new/g" "$f"
+    done
+  done
+  if [ -d .github/workflows ]; then
+    # pinact exits non-zero on pins it cannot verify (a branch such as `# nightly`) after
+    # updating the rest, so its failure is a warning.
+    GITHUB_TOKEN=$(gh auth token) pinact run -u || warn "pinact left some pins as they were"
+  fi
+}
+
+# The cheap local gate: clippy with warnings as errors, and npm site builds. No tests: CI runs those.
+# `check cargo` stops after Rust.
+check() {
+  local d
+  for d in $(lock_dirs Cargo.lock Cargo.toml); do
+    (cd "$d" && nice -n 19 cargo clippy --workspace --all-targets --locked -- -D warnings) || return 1
+  done
+  [ "${1:-}" = cargo ] && return 0
+  for d in $(lock_dirs package-lock.json package.json) $(lock_dirs pnpm-lock.yaml package.json); do
+    (cd "$d" && nice -n 19 npm run --if-present build) || return 1
+  done
+}
+
+report() {
+  local stable pin
+  if [ -f deny.toml ]; then cargo deny check advisories >/dev/null 2>&1 || warn "$1: open advisories, run: cargo deny check advisories"; fi
+  stable=$(rustc +stable --version 2>/dev/null | awk '{print $2}')
+  pin=$(sed -nE 's/^channel *= *"([0-9][0-9.]*)".*/\1/p' rust-toolchain.toml 2>/dev/null)
+  if [ -n "$pin" ] && [ -n "$stable" ] && [ "$pin" != "$stable" ]; then warn "$1: rust-toolchain.toml pins $pin, stable is $stable"; fi
+}
+
+# One bounded agent attempt at fixing the build from the errors in $1. The caller judges it.
+fix() {
+  local log=$1 errors
+  errors=$(grep -E -A15 '(^|[[:space:]])error(\[|:)' "$log" | head -250)
+  [ -n "$errors" ] || errors=$(tail -150 "$log")
+  say "handing to a Haiku agent (budget \$$BUDGET)"
+  claude -p --model haiku --max-budget-usd "$BUDGET" --permission-mode acceptEdits \
+    --allowedTools "Read Edit Write Grep Glob Bash(cargo clippy:*) Bash(npm run --if-present build) Bash(git diff:*)" -- \
+    "Dependencies in this repo were just moved to their latest versions (see git diff). The build now fails; the log is below. Make the smallest source edits that make it pass, following the new versions' migration notes. Do not change dependency versions, add allow attributes, or skip checks. Enable a feature only where the failing code needs it: a feature that only tests need goes on a dev-dependency. Verify from the repo root with cargo clippy --workspace --all-targets --locked -- -D warnings or npm run --if-present build. Do not commit.
+
+$errors" >>"$log.agent" 2>&1
+}
+
+repo_info() {
+  slug=$(cd "$1" && gh repo view --json nameWithOwner -q .nameWithOwner) || return 1
+  base=$(cd "$1" && gh repo view --json defaultBranchRef -q .defaultBranchRef.name) || return 1
+}
+
+# A temporary worktree of $1 at $2, removed by the caller.
+worktree() {
+  wt=$(mktemp -d "${TMPDIR:-/tmp}/deps-$(basename "$1").XXXX")
+  git -C "$1" worktree add -q -B "$BRANCH" "$wt" "$2"
+}
+
+open_repo() {
+  local top=$1 name log
+  name=$(basename "$top")
+  repo_info "$top" || return 1
+  if [ "$(gh pr view "$BRANCH" -R "$slug" --json state -q .state 2>/dev/null)" = OPEN ]; then
+    say "$name: update PR already open, run land"
+    return 0
+  fi
+  git -C "$top" fetch -q origin "$base" && worktree "$top" "origin/$base" || return 1
+  log="$wt.log"
+  say "$name: updating in $wt"
+  (
+    cd "$wt" || exit 1
+    # A check that already fails on the base branch here (say, Linux-only code on macOS)
+    # cannot judge the bump, so CI alone does.
+    checked="Local clippy passed."
+    if ! check cargo >"$log" 2>&1; then
+      checked="Not checked locally: clippy already fails on $base on $(uname -s)."
+      warn "$name: clippy already fails on $base here, so CI alone decides"
+    fi
+    bump >>"$log" 2>&1 || { warn "$name: bump failed, see $log"; exit 1; }
+    report "$name"
+    git diff --quiet && { say "$name: already up to date"; exit 0; }
+    if [ "${checked#Local}" != "$checked" ] && ! check >>"$log" 2>&1; then
+      fix "$log"
+      check >>"$log" 2>&1 || { warn "$name: check still red after the agent, worktree $wt, log $log"; exit 1; }
+    fi
+    git add -u && git commit -q -m "$TITLE" && git push -q -f -u origin "$BRANCH" || exit 1
+    gh pr create -R "$slug" --base "$base" --head "$BRANCH" --title "$TITLE" \
+      --body "Every Cargo, npm, uv and GitHub Actions dependency moved to its latest release, majors included, with lockfiles regenerated. $checked"
+  )
+  [ $? -eq 0 ] || return 1
+  git -C "$top" worktree remove --force "$wt" && git -C "$top" branch -D "$BRANCH" >/dev/null 2>&1
+  rm -f "$log"
+}
+
+land_repo() {
+  local top=$1 name pr sha verdict run log
+  name=$(basename "$top")
+  repo_info "$top" || return 1
+  read -r pr sha verdict < <(gh pr view "$BRANCH" -R "$slug" --json number,headRefOid,state,statusCheckRollup --jq '
+    select(.state == "OPEN") | .statusCheckRollup as $c | [.number, .headRefOid,
+      (if ($c | length) == 0 then "none"
+       elif any($c[]; (.status // "COMPLETED") != "COMPLETED" or ((.state // "") | IN("PENDING", "EXPECTED"))) then "pending"
+       elif all($c[]; (.conclusion // .state) | IN("SUCCESS", "NEUTRAL", "SKIPPED")) then "green"
+       else "red" end)] | @tsv' 2>/dev/null)
+  [ -n "${pr:-}" ] || { say "$name: no open update PR"; return 0; }
+  case "$verdict" in
+    green)
+      # A repo whose merge rule is one `CI gate` job merges only on that job's verdict.
+      if grep -qs 'CI gate' "$top"/.github/workflows/*.y*ml &&
+        ! "$HOME/.claude/scripts/gh-ci-status.sh" --repo "$slug" --gate "CI gate" --min-checks 1 "$pr" >/dev/null 2>&1; then
+        say "$name: #$pr is not green on CI gate"
+        return 0
+      fi
+      gh pr merge "$pr" -R "$slug" --squash --delete-branch --match-head-commit "$sha" --subject "$TITLE" --body "" &&
+        say "$name: merged #$pr"
+      ;;
+    pending) say "$name: #$pr CI still running" ;;
+    none) say "$name: #$pr has no checks yet (CI queued, down, or not set up)" ;;
+    red)
+      # Only a failed build goes to the agent. Cancelled, timed-out or blocked runs do not.
+      run=$(gh run list -R "$slug" --branch "$BRANCH" --json databaseId,conclusion,headSha \
+        --jq "[.[] | select(.headSha == \"$sha\" and .conclusion == \"failure\")][0].databaseId // empty")
+      [ -n "$run" ] || { say "$name: #$pr is red but no run failed (cancelled, timed out or blocked), rerun its CI"; return 0; }
+      git -C "$top" fetch -q origin "$BRANCH" && worktree "$top" "origin/$BRANCH" || return 1
+      log="$wt.log"
+      gh run view "$run" -R "$slug" --log-failed 2>/dev/null | tail -200 >"$log"
+      [ -s "$log" ] || { warn "$name: could not read run $run's failed log, worktree $wt"; return 1; }
+      if (cd "$wt" && fix "$log"; ! git diff --quiet && git commit -qam "fix: build against updated dependencies" && git push -q origin "HEAD:$BRANCH"); then
+        say "$name: pushed an agent fix to #$pr, run land again after CI"
+        git -C "$top" worktree remove --force "$wt"
+        rm -f "$log"
+      else
+        warn "$name: #$pr is red and the agent did not fix it. Worktree $wt, log $log"
+        return 1
+      fi
+      ;;
+  esac
+}
+
+tools() {
+  local outdated
+  run() { say "$*"; "$@" || warn "failed: $*"; }
+  if command -v brew >/dev/null; then
+    run brew update
+    run brew upgrade
+    run brew cleanup
+  fi
+  command -v mas >/dev/null && run mas upgrade
+  run rustup update
+  outdated=$(cargo install-update -l 2>/dev/null | awk '$4 == "Yes" {print $1}')
+  [ -n "$outdated" ] && run cargo binstall -y $outdated
+  run uv tool upgrade --all
+  run node_update
+}
+
+# Under nvm: install the newest Node in the DEPS_UPDATE_NODE line (default 24), carrying the
+# global packages over, and make it the default. Then move every global package to latest.
+node_update() (
+  local nvm="${NVM_DIR:-$HOME/.nvm}/nvm.sh"
+  if [ -s "$nvm" ]; then
+    set +u
+    . "$nvm" || exit 1
+    nvm install "${DEPS_UPDATE_NODE:-24}" --reinstall-packages-from=default --latest-npm || exit 1
+    nvm alias default "${DEPS_UPDATE_NODE:-24}" && nvm use default || exit 1
+  fi
+  npm install -g $(npm ls -g --depth=0 --json | jq -r '.dependencies | keys[] | . + "@latest"')
+)
+
+cmd=${1:-}
+shift || true
+case "$cmd" in
+  open | land)
+    [ $# -gt 0 ] || { warn "usage: deps-update $cmd <repo>..."; exit 2; }
+    rc=0
+    for r in "$@"; do
+      top=$(git -C "$r" rev-parse --show-toplevel 2>/dev/null) || { warn "$r: not a git repo"; rc=1; continue; }
+      "${cmd}_repo" "$top" || rc=1
+    done
+    exit $rc
+    ;;
+  tools) tools ;;
+  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
