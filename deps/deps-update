@@ -42,20 +42,52 @@ sed_i() { sed -i.bak "$@" && rm -f "${*: -1}.bak"; }
 # A new major can drop a feature the manifest still asks for (sha2 0.11 has no `std`). Drop it and
 # lock again; the clippy gate then shows whether anything needed it.
 lock() {
-  local out x f m
-  for _ in 1 2 3 4 5; do
+  local out x f v y m
+  for _ in 1 2 3 4 5 6 7 8; do
     out=$(cargo generate-lockfile 2>&1) && return 0
     printf '%s\n' "$out"
     x="" f=""
     read -r x f < <(sed -nE 's/.*depends on `([^`]+)` with feature `([^`]+)` but .* does not have that feature.*/\1 \2/p' <<<"$out" | head -1)
-    [ -n "$f" ] || return 1
-    for m in $(git ls-files ':(glob)**/Cargo.toml'); do
-      grep -qE "^$x *=.*\"$f\"" "$m" || continue
-      sed_i -E "/^$x *=/{s/\"$f\", *//; s/, *\"$f\"//; s/\"$f\"//; s/, *features *= *\[\]//; }" "$m"
-      warn "$m: $x no longer has feature $f, dropped it"
-    done
+    if [ -n "$f" ]; then
+      for m in $(git ls-files ':(glob)**/Cargo.toml'); do
+        grep -qE "^$x *=.*\"$f\"" "$m" || continue
+        sed_i -E "/^$x *=/{s/\"$f\", *//; s/, *\"$f\"//; s/\"$f\"//; s/, *features *= *\[\]//; }" "$m"
+        warn "$m: $x no longer has feature $f, dropped it"
+      done
+      continue
+    fi
+    # A family that pins its siblings exactly (rolldown pins rolldown_common at its own version):
+    # match our pin to theirs.
+    x=$(sed -nE 's/^error: failed to select a version for `([^`]+)`\.$/\1/p' <<<"$out" | head -1)
+    v=$(sed -nE 's/^versions that meet the requirements `=([^`]+)` are: .*/\1/p' <<<"$out" | head -1)
+    if [ -n "$x" ] && [ -n "$v" ] && repin "$x" "$v"; then continue; fi
+    # Only a yanked release matches (the deno crates need hipstr 0.6): keep the previous lockfile,
+    # take the manifest changes, and update every other package.
+    y=$(sed -nE 's/^error: failed to select a version for the requirement `([^ ]+) = .*/\1/p' <<<"$out" | head -1)
+    if [ -n "$y" ] && grep -q 'is yanked' <<<"$out" && git show HEAD:./Cargo.lock >Cargo.lock 2>/dev/null; then
+      cargo metadata --format-version 1 >/dev/null || return 1
+      awk -v y="\"$y\"" '/^\[\[package\]\]/ {p = 1; next}
+        p && /^name = / {n = $3}
+        p && /^version = / {if (n != y) print "-p " n "@" $3; p = 0}' Cargo.lock | tr -d '"' | xargs cargo update || return 1
+      warn "$y: its only matching release is yanked, so the previous lockfile was kept and the rest updated"
+      return 0
+    fi
+    return 1
   done
   return 1
+}
+
+# Set an exact `=` pin of crate $1 to $2 wherever the manifests declare one.
+repin() {
+  local m hit=1
+  for m in $(git ls-files ':(glob)**/Cargo.toml'); do
+    grep -qE "^$1 *= *(\{ *version *= *)?\"=" "$m" || continue
+    grep -qE "^$1 *= *(\{ *version *= *)?\"=$2\"" "$m" && continue
+    sed_i -E "s/^($1 *= *(\{ *version *= *)?)\"=[^\"]+\"/\1\"=$2\"/" "$m"
+    warn "$m: $1 pinned to $2, the version its family pins"
+    hit=0
+  done
+  return $hit
 }
 
 # An exact `=` pin that the upgrade moved past what the rest of the graph uses splits a crate that
@@ -134,6 +166,23 @@ bundle() {
 # pinact skips a pin whose comment carries more than the version (`# v2.90.8, just`), which can
 # leave one action on two commits. Move every pin of an action to its newest, keeping the rest of
 # the comment.
+# Actions on a branch rather than a tag (`@stable`, or a commit marked `# master`) move to that
+# branch's head, pinned by commit; pinact handles only tags.
+branch_pins() {
+  local path ref c branch sha f
+  git grep -hoE 'uses: [^@ ]+@[^ ]+( # [^ ]+)?$' -- .github | sed -E 's/^uses: //' | sort -u |
+    while read -r path c branch; do
+      ref=${path#*@} path=${path%@*}
+      if [[ $ref =~ ^[0-9a-f]{40}$ ]]; then [ "$c" = "#" ] || continue; else branch=$ref; fi
+      [[ $branch =~ ^v?[0-9] ]] && continue
+      sha=$(gh api "repos/$(cut -d/ -f1-2 <<<"$path")/branches/$branch" --jq .commit.sha 2>/dev/null) || continue
+      [ "$ref" = "$sha" ] && continue
+      for f in $(git grep -lF "$path@$ref" -- .github); do
+        sed_i -E "s|($path)@$ref( # $branch)?\$|\1@$sha # $branch|" "$f"
+      done
+    done
+}
+
 unify_pins() {
   local action sha ver f
   git grep -hoE 'uses: [^@ ]+@[0-9a-f]{40} # v?[0-9][^ ,]*' -- .github |
@@ -147,9 +196,24 @@ unify_pins() {
 }
 
 bump() {
-  local d f tok name old new
+  local d f tok name old new stable pin
+  # A toolchain pinned to a version moves to the current stable, at the same precision.
+  stable=$(rustc +stable --version 2>/dev/null | awk '{print $2}')
+  for f in $(git ls-files ':(glob)**/rust-toolchain.toml' ':(glob)**/rust-toolchain'); do
+    pin=$(sed -nE 's/^channel *= *"([0-9]+\.[0-9]+(\.[0-9]+)?)".*/\1/p' "$f")
+    [ -n "$pin" ] && [ -n "$stable" ] || continue
+    new=$stable
+    [ "${pin//[^.]/}" = "." ] && new=${stable%.*}
+    [ "$pin" = "$new" ] || sed_i "s/^channel *= *\"$pin\"/channel = \"$new\"/" "$f"
+  done
   for d in $(lock_dirs Cargo.lock Cargo.toml); do
-    (cd "$d" && cargo upgrade --incompatible allow --pinned allow && rm Cargo.lock && lock && hold_pins) || return 1
+    (
+      cd "$d" || exit 1
+      # cargo upgrade rewrites the manifests, then fails if its own lockfile update cannot resolve;
+      # lock below handles that case.
+      cargo upgrade --incompatible allow --pinned allow || warn "$d: cargo upgrade could not lock, resolving below"
+      rm -f Cargo.lock && lock && hold_pins
+    ) || return 1
   done
   for d in $(js_dirs); do
     (
@@ -184,7 +248,16 @@ bump() {
     # updating the rest, so its failure is a warning.
     GITHUB_TOKEN=$(gh auth token) pinact run -u || warn "pinact left some pins as they were"
     unify_pins
+    branch_pins
   fi
+}
+
+# Apply every machine-applicable clippy suggestion, which covers most lints a new toolchain adds.
+autofix() {
+  local d
+  for d in $(lock_dirs Cargo.lock Cargo.toml); do
+    (cd "$d" && nice -n 19 cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --locked)
+  done
 }
 
 # The cheap local gate: clippy with warnings as errors, and npm site builds. No tests: CI runs those.
@@ -201,11 +274,7 @@ check() {
 }
 
 report() {
-  local stable pin
   if [ -f deny.toml ]; then cargo deny check advisories >/dev/null 2>&1 || warn "$1: open advisories, run: cargo deny check advisories"; fi
-  stable=$(rustc +stable --version 2>/dev/null | awk '{print $2}')
-  pin=$(sed -nE 's/^channel *= *"([0-9][0-9.]*)".*/\1/p' rust-toolchain.toml 2>/dev/null)
-  if [ -n "$pin" ] && [ -n "$stable" ] && [ "$pin" != "$stable" ]; then warn "$1: rust-toolchain.toml pins $pin, stable is $stable"; fi
 }
 
 # One bounded agent attempt at fixing the build from the errors in $1. The caller judges it.
@@ -253,17 +322,21 @@ open_repo() {
     cd "$wt" || exit 1
     # A check that already fails on the base branch here (say, Linux-only code on macOS)
     # cannot judge the bump, so CI alone does.
-    checked="Local clippy passed."
-    if ! check cargo >"$log" 2>&1; then
-      checked="Not checked locally: clippy already fails on $base on $(uname -s)."
-      warn "$name: clippy already fails on $base here, so CI alone decides"
-    fi
+    base_ok=1
+    check cargo >"$log" 2>&1 || base_ok=0
     bump >>"$log" 2>&1 || { warn "$name: bump failed, see $log"; exit 1; }
     report "$name"
     git diff --quiet && { say "$name: already up to date"; exit 0; }
-    if [ "${checked#Local}" != "$checked" ] && ! check >>"$log" 2>&1; then
-      fix "$log"
-      check >>"$log" 2>&1 || { warn "$name: check still red after the agent, worktree $wt, log $log"; exit 1; }
+    autofix >>"$log" 2>&1
+    checked="Local clippy passed."
+    if ! check >>"$log" 2>&1; then
+      if [ $base_ok = 1 ]; then
+        fix "$log"
+        check >>"$log" 2>&1 || { warn "$name: check still red after the agent, worktree $wt, log $log"; exit 1; }
+      else
+        checked="Not checked locally: clippy already fails on $base on $(uname -s)."
+        warn "$name: clippy already fails on $base here, so CI alone decides"
+      fi
     fi
     bundle >>"$log" 2>&1 || { warn "$name: rebuilding a committed dist/ failed, worktree $wt, log $log"; exit 1; }
     git add -u && git commit -q -m "$TITLE" && git push -q -f -u origin "$BRANCH" || exit 1
