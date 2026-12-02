@@ -36,7 +36,8 @@ lock_dirs() {
 }
 
 # In-place edit that works with both BSD (macOS) and GNU (Linux) sed.
-sed_i() { sed -i.bak "$1" "$2" && rm -f "$2.bak"; }
+# The last argument is the file.
+sed_i() { sed -i.bak "$@" && rm -f "${*: -1}.bak"; }
 
 # An exact `=` pin that the upgrade moved past what the rest of the graph uses splits a crate that
 # was one copy into two. Such a pin rides along with its dependents (pybuild's get-size2 follows
@@ -55,21 +56,76 @@ hold_pins() {
   [ $moved = 0 ] || cargo generate-lockfile
 }
 
+# Install a JavaScript project. $1 is npm or pnpm, $2 frozen (from the lockfile) or fresh. A peer
+# range that rejects the tree (typescript-eslint behind a new TypeScript) fails npm 12; retry the
+# way older npm resolved it, and leave the verdict to CI.
+js_install() {
+  if [ "$1" = pnpm ]; then
+    if [ "$2" = frozen ]; then pnpm install --frozen-lockfile; else pnpm install; fi
+    return
+  fi
+  local cmd=(npm install)
+  [ "$2" = frozen ] && cmd=(npm ci)
+  "${cmd[@]}" --no-audit --no-fund && return
+  warn "$PWD: npm refused a peer range, installing with --legacy-peer-deps"
+  "${cmd[@]}" --no-audit --no-fund --legacy-peer-deps
+}
+
+js_dirs() { lock_dirs package-lock.json package.json; lock_dirs pnpm-lock.yaml package.json; }
+js_pm() { if [ -f pnpm-lock.yaml ]; then echo pnpm; else echo npm; fi; }
+
+install_js() {
+  local d
+  for d in $(js_dirs); do
+    (cd "$d" && js_install "$(js_pm)" frozen) || return 1
+  done
+}
+
+# A JavaScript action commits its bundle, so a dependency bump must rebuild it. For each package
+# with a committed dist/, run the script that writes there (ncc, esbuild and the like) and stage it.
+bundle() {
+  local p s
+  for p in $(git ls-files ':(glob)**/package.json' ':(exclude,glob)**/tests/**' ':(exclude,glob)**/test/**' \
+    ':(exclude,glob)**/fixtures/**' | while read -r f; do dirname "$f"; done); do
+    [ -n "$(git ls-files "$p/dist")" ] || continue
+    s=$(jq -r '.scripts // {} | to_entries[] | select(.value | test("ncc|dist/")) | .key' "$p/package.json" | head -1)
+    [ -n "$s" ] || { warn "$p/dist is committed but no script in $p/package.json writes it"; continue; }
+    (cd "$p" && npm run "$s") || return 1
+    git add -- "$p/dist"
+  done
+}
+
+# pinact skips a pin whose comment carries more than the version (`# v2.90.8, just`), which can
+# leave one action on two commits. Move every pin of an action to its newest, keeping the rest of
+# the comment.
+unify_pins() {
+  local action sha ver f
+  git grep -hoE 'uses: [^@ ]+@[0-9a-f]{40} # v?[0-9][^ ,]*' -- .github |
+    sed -E 's/uses: ([^@]+)@([0-9a-f]{40}) # (.*)/\1 \2 \3/' | sort -u | sort -k1,1 -k3,3V |
+    awk '{last[$1] = $2 " " $3} END {for (a in last) print a, last[a]}' |
+    while read -r action sha ver; do
+      for f in $(git grep -lF "$action@" -- .github); do
+        sed_i -E "s|($action)@[0-9a-f]{40} # v?[0-9][^ ,]*|\1@$sha # $ver|g" "$f"
+      done
+    done
+}
+
 bump() {
   local d f tok name old new
   for d in $(lock_dirs Cargo.lock Cargo.toml); do
     (cd "$d" && cargo upgrade --incompatible allow --pinned allow && rm Cargo.lock && cargo generate-lockfile && hold_pins) || return 1
   done
-  for d in $(lock_dirs package-lock.json package.json) $(lock_dirs pnpm-lock.yaml package.json); do
+  for d in $(js_dirs); do
     (
       cd "$d" || exit 1
-      ws=""
+      pm=$(js_pm) ws=""
       if grep -q '"workspaces"' package.json || [ -f pnpm-workspace.yaml ]; then ws="--workspaces --root"; fi
       # --peer reads the installed packages' peer ranges, so a bump a peer rejects is held back.
-      if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else npm ci --no-audit --no-fund; fi || exit 1
+      js_install "$pm" frozen || exit 1
       npx -y npm-check-updates -u --peer $ws || exit 1
       rm -rf node_modules
-      if [ -f pnpm-lock.yaml ]; then rm pnpm-lock.yaml && pnpm install; else rm package-lock.json && npm install --no-audit --no-fund; fi
+      if [ "$pm" = pnpm ]; then rm pnpm-lock.yaml; else rm package-lock.json; fi
+      js_install "$pm" fresh
     ) || return 1
   done
   for d in $(lock_dirs uv.lock pyproject.toml); do
@@ -88,6 +144,7 @@ bump() {
     # pinact exits non-zero on pins it cannot verify (a branch such as `# nightly`) after
     # updating the rest, so its failure is a warning.
     GITHUB_TOKEN=$(gh auth token) pinact run -u || warn "pinact left some pins as they were"
+    unify_pins
   fi
 }
 
@@ -99,7 +156,7 @@ check() {
     (cd "$d" && nice -n 19 cargo clippy --workspace --all-targets --locked -- -D warnings) || return 1
   done
   [ "${1:-}" = cargo ] && return 0
-  for d in $(lock_dirs package-lock.json package.json) $(lock_dirs pnpm-lock.yaml package.json); do
+  for d in $(js_dirs); do
     (cd "$d" && nice -n 19 npm run --if-present build) || return 1
   done
 }
@@ -163,6 +220,7 @@ open_repo() {
       fix "$log"
       check >>"$log" 2>&1 || { warn "$name: check still red after the agent, worktree $wt, log $log"; exit 1; }
     fi
+    bundle >>"$log" 2>&1 || { warn "$name: rebuilding a committed dist/ failed, worktree $wt, log $log"; exit 1; }
     git add -u && git commit -q -m "$TITLE" && git push -q -f -u origin "$BRANCH" || exit 1
     gh pr create -R "$slug" --base "$base" --head "$BRANCH" --title "$TITLE" \
       --body "Every Cargo, npm, uv and GitHub Actions dependency moved to its latest release, majors included, with lockfiles regenerated. $checked"
@@ -205,7 +263,7 @@ land_repo() {
       log="$wt.log"
       gh run view "$run" -R "$slug" --log-failed 2>/dev/null | tail -200 >"$log"
       [ -s "$log" ] || { warn "$name: could not read run $run's failed log, worktree $wt"; return 1; }
-      if (cd "$wt" && fix "$log"; ! git diff --quiet && git commit -qam "fix: build against updated dependencies" && git push -q origin "HEAD:$BRANCH"); then
+      if (cd "$wt" && fix "$log"; ! git diff --quiet && install_js >>"$log" 2>&1 && bundle >>"$log" 2>&1 && git commit -qam "fix: build against updated dependencies" && git push -q origin "HEAD:$BRANCH"); then
         say "$name: pushed an agent fix to #$pr, run land again after CI"
         git -C "$top" worktree remove --force "$wt"
         rm -f "$log"

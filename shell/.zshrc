@@ -117,3 +117,7 @@ if (( OS_MACOS )); then
   eval "$(starship init zsh)"
   [[ -f "${HOME}/.config/broot/launcher/bash/br" ]] && source "${HOME}/.config/broot/launcher/bash/br"
 fi
+export PATH="$HOME/.local/bin:$PATH"
+
+# Claude Code: no prompt for rm on mounted drives (scratch RAM disk)
+export CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT=1

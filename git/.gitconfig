@@ -19,13 +19,16 @@
 [pull]
 	rebase = false
 [commit]
-        template = ~/.gitmessage.txt
-
+    template = ~/.gitmessage.txt
+[pack]
+    windowMemory = 100m
+[url "git@github.com:clowdhaus/syg"]
+    insteadOf = https://github.com/clowdhaus/syg
 [credential "https://github.com"]
-	helper = 
-	helper = !/home/linuxbrew/.linuxbrew/bin/gh auth git-credential
+    helper =
+    helper = !gh auth git-credential
 [credential "https://gist.github.com"]
-	helper = 
-	helper = !/home/linuxbrew/.linuxbrew/bin/gh auth git-credential
+    helper =
+    helper = !gh auth git-credential
 [safe]
-	directory = 
+    directory =
