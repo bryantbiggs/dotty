@@ -102,6 +102,18 @@ link "$DOTFILES/shell/.bashrc"      "$HOME/.bashrc"
 link "$DOTFILES/shell/.bash_profile" "$HOME/.bash_profile"
 # path.zsh is sourced by .zshenv and .zprofile by absolute path, not linked.
 
+# .zshrc sources oh-my-zsh unconditionally, so a machine without it prints an
+# error on every new shell. A plain clone: oh-my-zsh's own installer rewrites
+# .zshrc, and its updater works on a clone.
+if [[ -d "$HOME/.oh-my-zsh" ]]; then
+  ok "~/.oh-my-zsh"
+elif [[ $CHECK_ONLY -eq 1 ]]; then
+  act "would clone oh-my-zsh into ~/.oh-my-zsh"
+else
+  git clone --quiet --depth 1 https://github.com/ohmyzsh/ohmyzsh.git "$HOME/.oh-my-zsh"
+  act "cloned oh-my-zsh into ~/.oh-my-zsh"
+fi
+
 echo
 echo "bin"
 # ~/.local/bin is already on PATH via the uv/rustup env shim that path.zsh sources.
