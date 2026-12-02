@@ -9,9 +9,9 @@
 #   deps-update tools            Update this machine: brew, mas, rustup, cargo tools, uv, Node 24
 #                                (nvm) and global npm packages.
 #
-# Environment: DEPS_UPDATE_JOBS (build jobs, default 4), DEPS_UPDATE_BUDGET (agent USD cap per
-# fix, default 1), DEPS_UPDATE_NODE (Node line under nvm, default 24). Rust toolchain pins are
-# left alone and reported when behind stable.
+# Environment: DEPS_UPDATE_REFRESH=1 (redo open update PRs too), DEPS_UPDATE_JOBS (build jobs,
+# default 4), DEPS_UPDATE_BUDGET (agent USD cap per fix, default 1), DEPS_UPDATE_NODE (Node line
+# under nvm, default 24). Rust toolchain pins are left alone and reported when behind stable.
 
 set -uo pipefail
 
@@ -39,6 +39,25 @@ lock_dirs() {
 # The last argument is the file.
 sed_i() { sed -i.bak "$@" && rm -f "${*: -1}.bak"; }
 
+# A new major can drop a feature the manifest still asks for (sha2 0.11 has no `std`). Drop it and
+# lock again; the clippy gate then shows whether anything needed it.
+lock() {
+  local out x f m
+  for _ in 1 2 3 4 5; do
+    out=$(cargo generate-lockfile 2>&1) && return 0
+    printf '%s\n' "$out"
+    x="" f=""
+    read -r x f < <(sed -nE 's/.*depends on `([^`]+)` with feature `([^`]+)` but .* does not have that feature.*/\1 \2/p' <<<"$out" | head -1)
+    [ -n "$f" ] || return 1
+    for m in $(git ls-files ':(glob)**/Cargo.toml'); do
+      grep -qE "^$x *=.*\"$f\"" "$m" || continue
+      sed_i -E "/^$x *=/{s/\"$f\", *//; s/, *\"$f\"//; s/\"$f\"//; s/, *features *= *\[\]//; }" "$m"
+      warn "$m: $x no longer has feature $f, dropped it"
+    done
+  done
+  return 1
+}
+
 # An exact `=` pin that the upgrade moved past what the rest of the graph uses splits a crate that
 # was one copy into two. Such a pin rides along with its dependents (pybuild's get-size2 follows
 # ruff), so put it back on their version.
@@ -53,22 +72,39 @@ hold_pins() {
     warn "$name: held at $other, the version its dependents use, not $pinned"
     moved=1
   done < <(sed -nE 's/^([A-Za-z0-9_-]+) *= *(\{ *version *= *)?"=([^"]+)".*/\1 \3/p' Cargo.toml)
-  [ $moved = 0 ] || cargo generate-lockfile
+  [ $moved = 0 ] || lock
 }
 
-# Install a JavaScript project. $1 is npm or pnpm, $2 frozen (from the lockfile) or fresh. A peer
-# range that rejects the tree (typescript-eslint behind a new TypeScript) fails npm 12; retry the
-# way older npm resolved it, and leave the verdict to CI.
+# Install a JavaScript project. $1 is npm or pnpm, $2 frozen (from the lockfile) or fresh. When a
+# peer range rejects a fresh npm tree (typescript-eslint caps TypeScript below 7), the rejected
+# package is held at the newest version that range allows, and the install runs again.
 js_install() {
   if [ "$1" = pnpm ]; then
     if [ "$2" = frozen ]; then pnpm install --frozen-lockfile; else pnpm install; fi
     return
   fi
-  local cmd=(npm install)
-  [ "$2" = frozen ] && cmd=(npm ci)
-  "${cmd[@]}" --no-audit --no-fund && return
-  warn "$PWD: npm refused a peer range, installing with --legacy-peer-deps"
-  "${cmd[@]}" --no-audit --no-fund --legacy-peer-deps
+  if [ "$2" = frozen ]; then npm ci --no-audit --no-fund; return; fi
+  local out pkg range ver m
+  for _ in 1 2 3 4 5 6; do
+    out=$(npm install --no-audit --no-fund 2>&1) && { printf '%s\n' "$out"; return 0; }
+    printf '%s\n' "$out"
+    pkg="" range=""
+    read -r pkg range < <(sed -nE 's/^npm error peer (@?[^@ ]+)@"([^"]+)" from .*/\1 \2/p' <<<"$out" | head -1)
+    [ -n "$range" ] || return 1
+    ver=$(npm view "$pkg@$range" version --json | jq -r 'if type == "array" then .[] else . end' | sort -V | tail -1)
+    [ -n "$ver" ] || return 1
+    for m in $(git ls-files ':(glob)**/package.json' ':(exclude,glob)**/tests/**' ':(exclude,glob)**/test/**' \
+      ':(exclude,glob)**/fixtures/**'); do
+      jq -e --arg p "$pkg" '(.dependencies // {}) + (.devDependencies // {}) | has($p)' "$m" >/dev/null || continue
+      jq --arg p "$pkg" --arg v "^$ver" '
+        if (.dependencies // {}) | has($p) then .dependencies[$p] = $v else . end
+        | if (.devDependencies // {}) | has($p) then .devDependencies[$p] = $v else . end' "$m" >"$m.new" &&
+        mv "$m.new" "$m"
+      warn "$m: $pkg held at $ver, the newest its peers allow ($range)"
+    done
+    rm -rf node_modules package-lock.json
+  done
+  return 1
 }
 
 js_dirs() { lock_dirs package-lock.json package.json; lock_dirs pnpm-lock.yaml package.json; }
@@ -113,23 +149,26 @@ unify_pins() {
 bump() {
   local d f tok name old new
   for d in $(lock_dirs Cargo.lock Cargo.toml); do
-    (cd "$d" && cargo upgrade --incompatible allow --pinned allow && rm Cargo.lock && cargo generate-lockfile && hold_pins) || return 1
+    (cd "$d" && cargo upgrade --incompatible allow --pinned allow && rm Cargo.lock && lock && hold_pins) || return 1
   done
   for d in $(js_dirs); do
     (
       cd "$d" || exit 1
       pm=$(js_pm) ws=""
       if grep -q '"workspaces"' package.json || [ -f pnpm-workspace.yaml ]; then ws="--workspaces --root"; fi
-      # --peer reads the installed packages' peer ranges, so a bump a peer rejects is held back.
-      js_install "$pm" frozen || exit 1
-      npx -y npm-check-updates -u --peer $ws || exit 1
+      npx -y npm-check-updates -u $ws || exit 1
       rm -rf node_modules
       if [ "$pm" = pnpm ]; then rm pnpm-lock.yaml; else rm package-lock.json; fi
       js_install "$pm" fresh
     ) || return 1
   done
   for d in $(lock_dirs uv.lock pyproject.toml); do
-    (cd "$d" && rm uv.lock && uv lock) || return 1
+    # A repo can pin uv itself (`required-version`); then its lockfile stays as it was.
+    (cd "$d" && rm uv.lock && uv lock) || {
+      git show "HEAD:./$d/uv.lock" >"$d/uv.lock"
+      warn "$d: uv lock failed (a required-version pin?), lockfile left as it was"
+      continue
+    }
     grep -nE '^[[:space:]]*"[A-Za-z0-9_.-]+[^"]*(<|==)' "$d/pyproject.toml" | sed "s|^|$d/pyproject.toml: capped: |" >&2
   done
   for f in $(git ls-files '.github/workflows/*.yml' '.github/workflows/*.yaml'); do
@@ -197,10 +236,16 @@ open_repo() {
   local top=$1 name log
   name=$(basename "$top")
   repo_info "$top" || return 1
-  if [ "$(gh pr view "$BRANCH" -R "$slug" --json state -q .state 2>/dev/null)" = OPEN ]; then
-    say "$name: update PR already open, run land"
-    return 0
-  fi
+  # An open update PR is left alone, unless it conflicts with the base: then the update is redone
+  # on top of the base and force-pushed to the same PR.
+  local pr_state refresh=""
+  pr_state=$(gh pr view "$BRANCH" -R "$slug" --json state,mergeable -q '"\(.state) \(.mergeable)"' 2>/dev/null)
+  case "$pr_state" in
+    "OPEN CONFLICTING") refresh=1 && say "$name: update PR conflicts with $base, redoing it on top" ;;
+    OPEN*)
+      if [ -n "${DEPS_UPDATE_REFRESH:-}" ]; then refresh=1; else say "$name: update PR already open, run land" && return 0; fi
+      ;;
+  esac
   git -C "$top" fetch -q origin "$base" && worktree "$top" "origin/$base" || return 1
   log="$wt.log"
   say "$name: updating in $wt"
@@ -222,6 +267,7 @@ open_repo() {
     fi
     bundle >>"$log" 2>&1 || { warn "$name: rebuilding a committed dist/ failed, worktree $wt, log $log"; exit 1; }
     git add -u && git commit -q -m "$TITLE" && git push -q -f -u origin "$BRANCH" || exit 1
+    [ -z "$refresh" ] || { say "$name: update PR refreshed"; exit 0; }
     gh pr create -R "$slug" --base "$base" --head "$BRANCH" --title "$TITLE" \
       --body "Every Cargo, npm, uv and GitHub Actions dependency moved to its latest release, majors included, with lockfiles regenerated. $checked"
   )
