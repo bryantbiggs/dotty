@@ -93,6 +93,44 @@ repin() {
 # An exact `=` pin that the upgrade moved past what the rest of the graph uses splits a crate that
 # was one copy into two. Such a pin rides along with its dependents (pybuild's get-size2 follows
 # ruff), so put it back on their version.
+# A git dependency on one of our own repositories (`git = "https://github.com/<owner>/x", rev = ...`)
+# moves to that repository's default-branch head. Pins on anyone else's repositories stay: those
+# usually track something else, such as clippy_utils tracking a nightly.
+git_pins() {
+  local owner url r sha m
+  owner=$(git remote get-url origin | sed -E 's#.*github\.com[:/]([^/]+)/.*#\1#')
+  git grep -hoE "git *= *\"https://github\.com/$owner/[A-Za-z0-9_.-]+\"" -- ':(glob)**/Cargo.toml' |
+    sed -E 's/.*"(.*)"/\1/; s/\.git$//' | sort -u |
+    while read -r url; do
+      r=${url#https://github.com/}
+      sha=$(gh api "repos/$r/commits/HEAD" --jq .sha 2>/dev/null) || { warn "$r: could not read its default branch"; continue; }
+      for m in $(git grep -lE "git *= *\"$url(\.git)?\"" -- ':(glob)**/Cargo.toml'); do
+        sed_i -E "\#git *= *\"$url(\.git)?\"#s/rev *= *\"[0-9a-f]+\"/rev = \"$sha\"/" "$m"
+      done
+    done
+}
+
+# When a git dependency of ours pins a repository we also pin, at another commit, the build carries
+# two copies of it whose types do not mix (chmbr pins syg, and so does chmbr's oar). Move our pin to
+# the commit that dependency uses, and lock again.
+unify_git() {
+  local url shas ours theirs m changed=1
+  while read -r url shas; do
+    ours=$(sed -nE "\#git *= *\"$url(\.git)?\"#s/.*rev *= *\"([0-9a-f]+)\".*/\1/p" $(git ls-files ':(glob)**/Cargo.toml') | sort -u)
+    [ "$(wc -w <<<"$ours")" -eq 1 ] || continue
+    theirs=$(tr ' ' '\n' <<<"$shas" | grep -v "^$ours" | sort -u)
+    if [ "$(wc -w <<<"$theirs")" -ne 1 ]; then warn "$url: locked at several commits ($shas), left as is"; continue; fi
+    for m in $(git grep -lE "git *= *\"$url(\.git)?\"" -- ':(glob)**/Cargo.toml'); do
+      sed_i -E "\#git *= *\"$url(\.git)?\"#s/rev *= *\"[0-9a-f]+\"/rev = \"$theirs\"/" "$m"
+    done
+    warn "$url: pinned to ${theirs:0:12}, the commit our other git dependencies use"
+    changed=0
+  done < <(sed -nE 's/^source = "git\+(https:[^?#"]+)[^#"]*#([0-9a-f]{40})"$/\1 \2/p' Cargo.lock | sed -E 's/\.git / /' | sort -u |
+    awk '{n[$1]++; s[$1] = s[$1] " " $2} END {for (u in n) if (n[u] > 1) print u s[u]}')
+  [ $changed = 0 ] || return 0
+  rm -f Cargo.lock && lock
+}
+
 hold_pins() {
   local name pinned other moved=0
   while read -r name pinned; do
@@ -206,13 +244,14 @@ bump() {
     [ "${pin//[^.]/}" = "." ] && new=${stable%.*}
     [ "$pin" = "$new" ] || sed_i "s/^channel *= *\"$pin\"/channel = \"$new\"/" "$f"
   done
+  [ -z "$(lock_dirs Cargo.lock Cargo.toml)" ] || git_pins
   for d in $(lock_dirs Cargo.lock Cargo.toml); do
     (
       cd "$d" || exit 1
       # cargo upgrade rewrites the manifests, then fails if its own lockfile update cannot resolve;
       # lock below handles that case.
       cargo upgrade --incompatible allow --pinned allow || warn "$d: cargo upgrade could not lock, resolving below"
-      rm -f Cargo.lock && lock && hold_pins
+      rm -f Cargo.lock && lock && hold_pins && unify_git
     ) || return 1
   done
   for d in $(js_dirs); do
